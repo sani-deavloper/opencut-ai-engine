@@ -7,6 +7,10 @@ AI-ENGINE-SPEC.md §6.1):
   POST /text-to-image      JSON {prompt, width, height} — synchronous
   POST /text-to-video      JSON {prompt, seconds?, aspect_ratio?} -> job_id
   POST /image-to-video     multipart image + prompt -> job_id
+  POST /ai-edit            multipart image + instruction — synchronous
+                           (Google Gemini; 503 when GEMINI_API_KEY unset)
+  POST /ai-plan            JSON {prompt, project} -> validated edit plan
+                           (Google Gemini text; 503 when key unset)
   GET  /status/{job_id}    job state; result_url when done
   GET  /files/{name}       temporarily hosted upload / result (no auth —
                            Agnes must fetch uploads; names are unguessable
@@ -17,6 +21,7 @@ Auth: X-API-Key (or Authorization: Bearer) on everything except
 provider can be swapped without touching this contract.
 """
 import base64
+import json
 import threading
 import time
 from pathlib import Path
@@ -26,8 +31,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from . import config, jobs, storage
-from .providers import agnes, pollinations
+from . import config, jobs, planning, storage
+from .providers import agnes, gemini, pollinations
 from .security import rate_limit, require_api_key
 
 app = FastAPI(title="OpenCut Studio AI Engine", version="1.0.0")
@@ -95,6 +100,11 @@ class TextToVideoIn(BaseModel):
     prompt: str
     seconds: int | None = None
     aspect_ratio: str | None = None
+
+
+class AiPlanIn(BaseModel):
+    prompt: str
+    project: dict | None = None
 
 
 ALLOWED_ASPECT_RATIOS = set(agnes.SUPPORTED_RATIOS) | {"21:9"}
@@ -287,6 +297,137 @@ def image_to_video(
     return {"success": True, "job_id": job["id"]}
 
 
+def _clean_instruction(instruction: str) -> str:
+    instruction = (instruction or "").strip()
+    if not instruction:
+        raise HTTPException(status_code=400, detail="An edit instruction is required.")
+    if len(instruction) > config.MAX_PROMPT_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Instruction is too long (max {config.MAX_PROMPT_CHARS} characters).",
+        )
+    return instruction
+
+
+def _image_upload_ext(image: UploadFile) -> str:
+    """Validate an uploaded image like /image-to-video does; return its ext."""
+    ext = Path(image.filename or "").suffix.lower()
+    content_type = (image.content_type or "").lower()
+    ext_by_type = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        ext = ext_by_type.get(content_type, "")
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only JPEG, PNG or WebP images are accepted.",
+        )
+    return ".jpg" if ext == ".jpeg" else ext
+
+
+@app.post("/ai-edit", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def ai_edit(
+    request: Request,
+    image: UploadFile = File(...),
+    instruction: str = Form(...),
+):
+    """Edit an uploaded image with Google Gemini (gemini-2.5-flash-image).
+
+    Synchronous, same response shape as /text-to-image. When the engine
+    has no GEMINI_API_KEY this answers 503 — the editor shows its honest
+    "AI Edit needs a Google AI Studio key" state instead of a fake edit.
+    """
+    instruction = _clean_instruction(instruction)
+    if not gemini.is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "AI Edit is not configured on this engine: set the "
+                "GEMINI_API_KEY environment variable (a Google AI Studio "
+                "key) to enable it."
+            ),
+        )
+    ext = _image_upload_ext(image)
+    cap_error = jobs.check_image_cap()
+    if cap_error:
+        raise HTTPException(status_code=429, detail=cap_error)
+
+    # The Gemini payload embeds the image as base64, so the bytes are
+    # needed in memory — read with the same cap as the other uploads.
+    data = image.file.read(config.MAX_UPLOAD_BYTES + 1)
+    if len(data) > config.MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Image is too large (max {config.MAX_UPLOAD_MB} MB).",
+        )
+    if not data:
+        raise HTTPException(status_code=400, detail="The uploaded image is empty.")
+
+    mime_by_ext = {".jpg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+    try:
+        edited, out_mime = gemini.edit_image(data, mime_by_ext[ext], instruction)
+    except gemini.GeminiNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except gemini.GeminiError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    out_ext = {v: k for k, v in mime_by_ext.items()}.get(out_mime.lower(), ".png")
+    name = storage.save_bytes(edited, out_ext)
+    jobs.record_image()
+    return {
+        "success": True,
+        "result_url": storage.public_url(name, _request_base(request)),
+        "provider": "gemini",
+    }
+
+
+@app.post("/ai-plan", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def ai_plan(body: AiPlanIn):
+    """Plan an edit from a plain-language instruction (AI Auto Edit).
+
+    Gemini (text model) proposes a plan; app.planning validates it
+    strictly against the editor's real capabilities before anything is
+    returned — unknown actions are dropped, numbers clamped, and parts
+    of the request the editor cannot do come back as plain notes.
+    """
+    prompt = _clean_prompt(body.prompt)
+    if not gemini.is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "AI Auto Edit is not configured on this engine: set the "
+                "GEMINI_API_KEY environment variable (a Google AI Studio "
+                "key) to enable it."
+            ),
+        )
+    project = body.project if isinstance(body.project, dict) else {}
+    user_content = (
+        "Project summary (JSON):\n"
+        + json.dumps(project, ensure_ascii=False)[:8000]
+        + "\n\nUser's editing request:\n"
+        + prompt
+    )
+    try:
+        raw_text = gemini.plan_edit(planning.SYSTEM_INSTRUCTION, user_content)
+    except gemini.GeminiNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except gemini.GeminiError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    try:
+        plan = planning.parse_plan_text(raw_text, project)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {
+        "success": True,
+        "actions": plan["actions"],
+        "notes": plan["notes"],
+        "provider": "gemini",
+    }
+
+
 @app.get("/status/{job_id}", dependencies=[Depends(require_api_key), Depends(rate_limit)])
 def status(job_id: str, request: Request):
     job = jobs.get_job(job_id)
@@ -299,6 +440,7 @@ def status(job_id: str, request: Request):
             "result_url": None,
             "url": None,
             "error": "job expired — please generate again",
+            "message": None,
         }
     result_url = job.get("result_url")
     if job["status"] == "done" and job.get("result_name"):
@@ -310,6 +452,9 @@ def status(job_id: str, request: Request):
         "result_url": result_url,
         "url": result_url,
         "error": job.get("error"),
+        # Waiting-state detail (e.g. 'queued' while the Agnes free
+        # queue is full) so clients can show an honest waiting message.
+        "message": job.get("message"),
     }
 
 

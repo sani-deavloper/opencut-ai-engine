@@ -49,6 +49,9 @@ def _bool(name: str, default: bool) -> bool:
 # --- Secrets (NEVER hardcode real values; env only) -------------------------
 AGNES_API_KEY = os.environ.get("AGNES_API_KEY", "")
 ENGINE_API_KEY = os.environ.get("ENGINE_API_KEY", "")
+# Optional: enables the Gemini-powered /ai-edit endpoint. When unset the
+# endpoint answers 503 (the editor shows an honest setup-pending state).
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 # --- Service ---------------------------------------------------------------
 # The engine's own public URL (Render URL). Used to build /files/ links
@@ -84,6 +87,13 @@ RATE_LIMIT_PER_MINUTE = _int("AI_RATE_LIMIT_PER_MINUTE", 30)
 
 # Agnes free video tier is ~1 effective RPM: serialise video creations.
 VIDEO_MIN_INTERVAL_SECONDS = _float("AI_VIDEO_MIN_INTERVAL_SECONDS", 60.0)
+# Agnes free video queue saturation: a create answered with HTTP 503
+# (error video_queue_full) created NO task and consumed NO quota — the
+# provider's own guidance is to keep retrying. The job waits in its
+# 'queued' state, retrying creation on this interval, up to this total
+# budget, before failing honestly.
+VIDEO_QUEUE_RETRY_SECONDS = _float("AI_VIDEO_QUEUE_RETRY_SECONDS", 20.0)
+VIDEO_QUEUE_BUDGET_SECONDS = _int("AI_VIDEO_QUEUE_BUDGET_SECONDS", 900)
 POLL_INTERVAL_SECONDS = _float("AI_POLL_INTERVAL_SECONDS", 5.0)
 JOB_TIMEOUT_SECONDS = _int("AI_JOB_TIMEOUT_SECONDS", 600)
 HTTP_TIMEOUT_SECONDS = _float("AI_HTTP_TIMEOUT_SECONDS", 120.0)

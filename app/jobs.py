@@ -144,6 +144,14 @@ def create_job(kind: str, prompt: str, seconds: int, aspect_ratio: str,
         "result_url": None,
         "result_name": None,
         "error": None,
+        # Human-readable state detail for non-error waiting states
+        # (currently: waiting out a full Agnes free queue).
+        "message": None,
+        "queue_attempts": 0,
+        "queue_since": None,
+        # Set when a keyframe create was rejected (HTTP 400) and the
+        # job retried in reference mode (see _create_with_queue_retry).
+        "mode_fallback": False,
         "created_at": time.time(),
     }
     with _lock:
@@ -208,6 +216,90 @@ def resume_unfinished() -> None:
         start_job(job_id)
 
 
+QUEUE_FULL_MESSAGE = "Agnes free queue is full — waiting for a slot"
+QUEUE_EXPIRED_MESSAGE = (
+    "The Agnes free video queue stayed full and no slot opened up in "
+    "time. Please try again later."
+)
+
+
+def _create_with_queue_retry(job_id: str, job: dict) -> str | None:
+    """Create the Agnes task, waiting out a saturated free queue.
+
+    Agnes answers queue saturation with HTTP 503 (video_queue_full):
+    no task is created and no quota is consumed, so the job stays in
+    its 'queued' state — with QUEUE_FULL_MESSAGE exposed via /status —
+    and creation is retried every VIDEO_QUEUE_RETRY_SECONDS until the
+    VIDEO_QUEUE_BUDGET_SECONDS budget runs out. Any other provider
+    error propagates immediately. Returns None if the job record
+    vanished (store reset/pruned) while waiting.
+    """
+    mode = "keyframe" if job["kind"] == "image-to-video" else "text"
+    deadline = time.time() + config.VIDEO_QUEUE_BUDGET_SECONDS
+    attempts = 0
+    reference_fallback_used = False
+    while True:
+        try:
+            return agnes.create_video(
+                prompt=job["prompt"],
+                seconds=int(job["seconds"]),
+                aspect_ratio=job["aspect_ratio"],
+                mode=mode,
+                first_frame=job.get("first_frame_url"),
+            )
+        except agnes.AgnesValidationError:
+            # Keyframe mode rejected the request (HTTP 400). Agnes
+            # documents a second image-input shape — reference mode
+            # (images: [url]) — for the same job flow, so retry ONCE
+            # with it before failing the job. The provider's own error
+            # text rides on the exception, so if the fallback also
+            # fails, the job error says exactly what Agnes rejected.
+            if (
+                job["kind"] == "image-to-video"
+                and mode == "keyframe"
+                and not reference_fallback_used
+            ):
+                reference_fallback_used = True
+                mode = "reference"
+                if get_job(job_id) is None:
+                    return None
+                update_job(
+                    job_id,
+                    status="queued",
+                    message=(
+                        "Keyframe mode was rejected — retrying with "
+                        "reference mode"
+                    ),
+                    mode_fallback=True,
+                )
+                continue
+            raise
+        except agnes.AgnesQueueFull:
+            attempts += 1
+            if time.time() >= deadline:
+                raise agnes.AgnesError(QUEUE_EXPIRED_MESSAGE) from None
+            current = get_job(job_id)
+            if current is None:
+                return None
+            update_job(
+                job_id,
+                status="queued",
+                message=QUEUE_FULL_MESSAGE,
+                queue_attempts=attempts,
+                queue_since=current.get("queue_since") or time.time(),
+            )
+            # Wait for the next retry slot, bailing out if the job
+            # record disappears (store reset/pruned) meanwhile.
+            wait_end = time.time() + min(
+                config.VIDEO_QUEUE_RETRY_SECONDS,
+                max(0.0, deadline - time.time()),
+            )
+            while time.time() < wait_end:
+                if get_job(job_id) is None:
+                    return None
+                time.sleep(min(0.5, wait_end - time.time()))
+
+
 def _run_job(job_id: str) -> None:
     job = get_job(job_id)
     if job is None:
@@ -219,19 +311,14 @@ def _run_job(job_id: str) -> None:
             wait = _pacing_wait()
             if wait > 0:
                 time.sleep(wait)
-            mode = "keyframe" if job["kind"] == "image-to-video" else "text"
-            video_id = agnes.create_video(
-                prompt=job["prompt"],
-                seconds=int(job["seconds"]),
-                aspect_ratio=job["aspect_ratio"],
-                mode=mode,
-                first_frame=job.get("first_frame_url"),
-            )
+            video_id = _create_with_queue_retry(job_id, job)
+            if video_id is None:
+                return  # record was pruned/reset while waiting
             _mark_video_create()
             _record_video_seconds(int(job["seconds"]))
-            update_job(job_id, agnes_video_id=video_id, status="processing")
+            update_job(job_id, agnes_video_id=video_id, status="processing", message=None)
         else:
-            update_job(job_id, status="processing")
+            update_job(job_id, status="processing", message=None)
 
         deadline = time.time() + config.JOB_TIMEOUT_SECONDS
         while time.time() < deadline:
