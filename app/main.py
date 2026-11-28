@@ -1,0 +1,324 @@
+"""OpenCut Studio AI Engine — FastAPI application.
+
+Serves three AI tools to the OpenCut Studio editor (contract:
+AI-ENGINE-SPEC.md §6.1):
+
+  GET  /health             liveness (no auth; keep-alive cron target)
+  POST /text-to-image      JSON {prompt, width, height} — synchronous
+  POST /text-to-video      JSON {prompt, seconds?, aspect_ratio?} -> job_id
+  POST /image-to-video     multipart image + prompt -> job_id
+  GET  /status/{job_id}    job state; result_url when done
+  GET  /files/{name}       temporarily hosted upload / result (no auth —
+                           Agnes must fetch uploads; names are unguessable
+                           and files are TTL-deleted)
+
+Auth: X-API-Key (or Authorization: Bearer) on everything except
+/health and /files/*. All provider calls live in app/providers/ so the
+provider can be swapped without touching this contract.
+"""
+import base64
+import threading
+import time
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
+
+from . import config, jobs, storage
+from .providers import agnes, pollinations
+from .security import rate_limit, require_api_key
+
+app = FastAPI(title="OpenCut Studio AI Engine", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=config.ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Consistent JSON errors: {"success": false, "error": "..."}
+# ---------------------------------------------------------------------------
+@app.exception_handler(HTTPException)
+async def http_error_handler(_request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"success": False, "error": str(exc.detail)},
+    )
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    if not config.ENGINE_API_KEY:
+        raise RuntimeError(
+            "ENGINE_API_KEY is not set. Refusing to start an unauthenticated "
+            "AI engine. Set it in the environment or in ai-engine/.env."
+        )
+    if not config.AGNES_API_KEY:
+        raise RuntimeError(
+            "AGNES_API_KEY is not set. The engine cannot call its provider "
+            "without it. Set it in the environment or in ai-engine/.env."
+        )
+    config.ensure_storage()
+    jobs.load()
+    jobs.cleanup_expired()
+    jobs.resume_unfinished()
+    _start_cleanup_loop()
+
+
+def _start_cleanup_loop() -> None:
+    def loop() -> None:
+        while True:
+            time.sleep(600)
+            try:
+                jobs.cleanup_expired()
+            except Exception:
+                pass
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Request models / validation helpers
+# ---------------------------------------------------------------------------
+class TextToImageIn(BaseModel):
+    prompt: str
+    width: int | None = None
+    height: int | None = None
+
+
+class TextToVideoIn(BaseModel):
+    prompt: str
+    seconds: int | None = None
+    aspect_ratio: str | None = None
+
+
+ALLOWED_ASPECT_RATIOS = set(agnes.SUPPORTED_RATIOS) | {"21:9"}
+
+
+def _clean_prompt(prompt: str) -> str:
+    prompt = (prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="A prompt is required.")
+    if len(prompt) > config.MAX_PROMPT_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Prompt is too long (max {config.MAX_PROMPT_CHARS} characters).",
+        )
+    return prompt
+
+
+def _clean_seconds(seconds: int | None) -> int:
+    if seconds is None:
+        return config.DEFAULT_VIDEO_SECONDS
+    if seconds < 4 or seconds > 12:
+        raise HTTPException(
+            status_code=400,
+            detail='Video length must be between 4 and 12 seconds.',
+        )
+    return seconds
+
+
+def _clean_aspect_ratio(aspect_ratio: str | None) -> str:
+    if not aspect_ratio:
+        return "16:9"
+    if aspect_ratio not in ALLOWED_ASPECT_RATIOS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported aspect_ratio '{aspect_ratio}'.",
+        )
+    return aspect_ratio
+
+
+def _guard_new_video_job(seconds: int) -> None:
+    """Concurrency + daily-cap guardrails for video jobs (spec §6.5)."""
+    active = jobs.active_video_job()
+    if active is not None:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "A video is already being generated. The free AI tier allows "
+                "one video at a time — please wait for it to finish."
+            ),
+        )
+    cap_error = jobs.check_video_cap(seconds)
+    if cap_error:
+        raise HTTPException(status_code=429, detail=cap_error)
+
+
+def _request_base(request: Request) -> str:
+    return str(request.base_url).rstrip("/")
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+@app.get("/health")
+def health():
+    return {"success": True, "provider": "agnes"}
+
+
+@app.post("/text-to-image", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def text_to_image(body: TextToImageIn, request: Request):
+    prompt = _clean_prompt(body.prompt)
+    cap_error = jobs.check_image_cap()
+    if cap_error:
+        raise HTTPException(status_code=429, detail=cap_error)
+
+    provider = "agnes"
+    try:
+        result = agnes.generate_image(prompt, body.width, body.height)
+    except agnes.AgnesError as exc:
+        if not config.POLLINATIONS_FALLBACK:
+            raise HTTPException(status_code=502, detail=str(exc))
+        # Fallback: Pollinations Classic (keyless, returns JPEG bytes).
+        try:
+            image_bytes = pollinations.fetch_image(prompt, body.width, body.height)
+        except pollinations.PollinationsError as fallback_exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"{exc} Fallback also failed: {fallback_exc}",
+            )
+        name = storage.save_bytes(image_bytes, ".jpg")
+        jobs.record_image()
+        return {
+            "success": True,
+            "result_url": storage.public_url(name, _request_base(request)),
+            "provider": "pollinations",
+        }
+
+    jobs.record_image()
+    # Re-host the result on the engine's own /files/ URL: Agnes result-URL
+    # expiry is undocumented, so the editor must not depend on it.
+    if result.get("b64_json"):
+        try:
+            raw = base64.b64decode(result["b64_json"])
+        except ValueError:
+            raw = b""
+        if raw:
+            name = storage.save_bytes(raw, ".png")
+            return {
+                "success": True,
+                "result_url": storage.public_url(name, _request_base(request)),
+                "provider": provider,
+            }
+    if result.get("url"):
+        name = storage.new_name(".png")
+        try:
+            storage.download_to_file(result["url"], storage.file_path(name))
+            return {
+                "success": True,
+                "result_url": storage.public_url(name, _request_base(request)),
+                "provider": provider,
+            }
+        except Exception:
+            # Re-hosting failed — pass the provider URL through rather
+            # than losing the generation.
+            return {"success": True, "result_url": result["url"], "provider": provider}
+    raise HTTPException(status_code=502, detail="Image provider returned no image.")
+
+
+@app.post("/text-to-video", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def text_to_video(body: TextToVideoIn):
+    prompt = _clean_prompt(body.prompt)
+    seconds = _clean_seconds(body.seconds)
+    aspect_ratio = _clean_aspect_ratio(body.aspect_ratio)
+    _guard_new_video_job(seconds)
+    job = jobs.create_job("text-to-video", prompt, seconds, aspect_ratio)
+    jobs.start_job(job["id"])
+    return {"success": True, "job_id": job["id"]}
+
+
+@app.post("/image-to-video", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def image_to_video(
+    request: Request,
+    image: UploadFile = File(...),
+    prompt: str = Form(...),
+    seconds: int | None = Form(None),
+    aspect_ratio: str | None = Form(None),
+):
+    prompt = _clean_prompt(prompt)
+    seconds = _clean_seconds(seconds)
+    aspect_ratio = _clean_aspect_ratio(aspect_ratio)
+
+    ext = Path(image.filename or "").suffix.lower()
+    content_type = (image.content_type or "").lower()
+    ext_by_type = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        ext = ext_by_type.get(content_type, "")
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only JPEG, PNG or WebP images are accepted.",
+        )
+    if ext == ".jpeg":
+        ext = ".jpg"
+
+    _guard_new_video_job(seconds)
+
+    # Host the upload at the engine's own public /files/ URL — Agnes
+    # fetches the first frame from there (no base64 for video).
+    try:
+        name, _size = storage.save_stream(image.file, ext, config.MAX_UPLOAD_BYTES)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Image is too large (max {config.MAX_UPLOAD_MB} MB).",
+        )
+    first_frame_url = storage.public_url(name, _request_base(request))
+
+    job = jobs.create_job(
+        "image-to-video",
+        prompt,
+        seconds,
+        aspect_ratio,
+        first_frame_name=name,
+        first_frame_url=first_frame_url,
+    )
+    jobs.start_job(job["id"])
+    return {"success": True, "job_id": job["id"]}
+
+
+@app.get("/status/{job_id}", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def status(job_id: str, request: Request):
+    job = jobs.get_job(job_id)
+    if job is None:
+        # Unknown job (expired, or the store was lost on a redeploy):
+        # a clean error state, never a 500 (spec §6.6).
+        return {
+            "success": True,
+            "status": "error",
+            "result_url": None,
+            "url": None,
+            "error": "job expired — please generate again",
+        }
+    result_url = job.get("result_url")
+    if job["status"] == "done" and job.get("result_name"):
+        # Rebuild from this request's base if PUBLIC_BASE_URL is unset.
+        result_url = storage.public_url(job["result_name"], _request_base(request))
+    return {
+        "success": True,
+        "status": job["status"],
+        "result_url": result_url,
+        "url": result_url,
+        "error": job.get("error"),
+    }
+
+
+@app.get("/files/{name}")
+def serve_file(name: str):
+    if not storage.is_valid_name(name):
+        raise HTTPException(status_code=404, detail="File not found.")
+    path = storage.file_path(name)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="File not found.")
+    media_type = storage.CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path, media_type=media_type)
