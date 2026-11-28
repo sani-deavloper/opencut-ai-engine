@@ -22,6 +22,24 @@ class AgnesError(Exception):
     """A provider call failed (carries a user-safe message)."""
 
 
+class AgnesQueueFull(AgnesError):
+    """The free video queue is saturated (HTTP 503 / video_queue_full).
+
+    No task was created and no quota was consumed — this is explicitly
+    retryable, unlike other provider errors.
+    """
+
+
+class AgnesValidationError(AgnesError):
+    """The provider rejected the request itself (HTTP 400).
+
+    Carries the provider's own error message so the failure is
+    diagnosable instead of a bare "HTTP 400". The job runner treats a
+    keyframe-mode validation failure specially: it retries once in
+    reference mode (same image, documented alternative input shape).
+    """
+
+
 def _headers() -> dict:
     return {
         "Authorization": f"Bearer {config.AGNES_API_KEY}",
@@ -109,8 +127,10 @@ def generate_image(
                 time.sleep(config.IMAGE_RETRY_DELAY_SECONDS)
                 continue
             if resp.status_code >= 400:
+                detail = _error_message(resp)
+                suffix = f": {detail}" if detail else ""
                 raise AgnesError(
-                    f"Image generation failed (HTTP {resp.status_code})."
+                    f"Image generation failed (HTTP {resp.status_code}){suffix}"
                 )
             try:
                 data = resp.json().get("data") or []
@@ -152,7 +172,56 @@ def build_video_payload(
         if not first_frame:
             raise AgnesError("Keyframe mode needs a first_frame URL.")
         payload["first_frame"] = first_frame
+    if mode == "reference":
+        if not first_frame:
+            raise AgnesError("Reference mode needs a reference image URL.")
+        payload["images"] = [first_frame]
     return payload
+
+
+def _error_message(resp: httpx.Response) -> str:
+    """The provider's own error message, verbatim (truncated), or ''.
+
+    Agnes answers validation failures with a JSON body like
+    {"error": {"message": "size must be 720P"}} — surfacing that text
+    turns a bare "HTTP 400" into an actionable diagnosis.
+    """
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if isinstance(error, dict):
+        for key in ("message", "code", "type"):
+            value = error.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:240]
+    elif isinstance(error, str) and error.strip():
+        return error.strip()[:240]
+    for key in ("message", "detail"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:240]
+    return ""
+
+
+def _error_text(resp: httpx.Response) -> str:
+    """Best-effort flat text of a provider error body, for classification."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    parts: list[str] = []
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        parts.extend(str(error.get(key) or "") for key in ("code", "message", "type"))
+    elif error:
+        parts.append(str(error))
+    if isinstance(body, dict):
+        parts.extend(str(body.get(key) or "") for key in ("message", "detail", "code"))
+    return " ".join(parts).lower()
 
 
 def create_video(
@@ -182,7 +251,26 @@ def create_video(
                 "Please try again in a minute."
             )
         if resp.status_code >= 400:
-            raise AgnesError(f"Video creation failed (HTTP {resp.status_code}).")
+            # Queue saturation (HTTP 503, error video_queue_full) created
+            # no task and consumed no quota — signal it separately so the
+            # job runner can wait and retry instead of failing the job.
+            if resp.status_code == 503 or "queue" in _error_text(resp):
+                raise AgnesQueueFull(
+                    "The free video queue is full (HTTP 503) — no task "
+                    "was created; waiting for a slot."
+                )
+            detail = _error_message(resp)
+            suffix = f": {detail}" if detail else ""
+            if resp.status_code == 400:
+                # A validation rejection — carry the provider's own
+                # words, and let the job runner apply its fallback
+                # (keyframe -> reference) for image-to-video jobs.
+                raise AgnesValidationError(
+                    f"Video creation failed (HTTP 400){suffix}"
+                )
+            raise AgnesError(
+                f"Video creation failed (HTTP {resp.status_code}){suffix}"
+            )
         try:
             body = resp.json()
         except ValueError as exc:
