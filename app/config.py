@@ -52,6 +52,11 @@ ENGINE_API_KEY = os.environ.get("ENGINE_API_KEY", "")
 # Optional: enables the Gemini-powered /ai-edit endpoint. When unset the
 # endpoint answers 503 (the editor shows an honest setup-pending state).
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+# Optional: enables the Pollinations video step of the video fallback
+# chain (gen.pollinations.ai requires an API key — free from
+# enter.pollinations.ai). When unset the step is skipped and video jobs
+# rely on Agnes -> Gemini Veo only.
+POLLINATIONS_API_KEY = os.environ.get("POLLINATIONS_API_KEY", "")
 
 # --- Service ---------------------------------------------------------------
 # The engine's own public URL (Render URL). Used to build /files/ links
@@ -94,6 +99,19 @@ VIDEO_MIN_INTERVAL_SECONDS = _float("AI_VIDEO_MIN_INTERVAL_SECONDS", 60.0)
 # budget, before failing honestly.
 VIDEO_QUEUE_RETRY_SECONDS = _float("AI_VIDEO_QUEUE_RETRY_SECONDS", 20.0)
 VIDEO_QUEUE_BUDGET_SECONDS = _int("AI_VIDEO_QUEUE_BUDGET_SECONDS", 900)
+# The Agnes stage of the video fallback chain gets at most this much of
+# the total queue budget before the job moves on to the next provider —
+# a permanently full Agnes queue must not starve the fallback chain.
+VIDEO_AGNES_QUEUE_BUDGET_SECONDS = _int("AI_VIDEO_AGNES_QUEUE_BUDGET_SECONDS", 240)
+# Gemini Veo video model (fallback provider #1 for video jobs).
+GEMINI_VIDEO_MODEL = os.environ.get("GEMINI_VIDEO_MODEL", "veo-3.1-fast-generate-preview")
+GEMINI_API_BASE_URL = os.environ.get(
+    "GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
+).rstrip("/")
+# Pollinations video (fallback provider #2): model on gen.pollinations.ai
+# and a generous timeout — the GET itself generates the video.
+POLLINATIONS_VIDEO_MODEL = os.environ.get("POLLINATIONS_VIDEO_MODEL", "veo")
+POLLINATIONS_VIDEO_TIMEOUT_SECONDS = _float("AI_POLLINATIONS_VIDEO_TIMEOUT_SECONDS", 600.0)
 POLL_INTERVAL_SECONDS = _float("AI_POLL_INTERVAL_SECONDS", 5.0)
 JOB_TIMEOUT_SECONDS = _int("AI_JOB_TIMEOUT_SECONDS", 600)
 HTTP_TIMEOUT_SECONDS = _float("AI_HTTP_TIMEOUT_SECONDS", 120.0)
