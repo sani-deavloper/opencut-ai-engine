@@ -1,4 +1,5 @@
-"""Google Gemini provider — AI Edit (image editing) only.
+"""Google Gemini provider — AI Edit (image editing), AI plan (text),
+and Veo video generation (the video fallback chain's second provider).
 
 Verified against Google's official Gemini API image-generation docs
 (ai.google.dev/gemini-api/docs/image-generation):
@@ -221,3 +222,185 @@ def plan_edit(
     if not text:
         raise GeminiError("Gemini returned an empty plan. Please try again.")
     return text
+
+
+# ---------------------------------------------------------------------------
+# Video — Veo via predictLongRunning (verified against Google's Veo docs,
+# ai.google.dev/gemini-api/docs/veo):
+#
+# - POST {base}/models/{model}:predictLongRunning with the API key in the
+#   `x-goog-api-key` header; body {"instances": [{"prompt": ...,
+#   "image": {"bytesBase64Encoded": ..., "mimeType": ...} (optional)}],
+#   "parameters": {"aspectRatio": "16:9"|"9:16", "durationSeconds": N}}.
+# - The response names a long-running operation; poll GET {base}/{name}
+#   until "done": true. The video lands at
+#   response.generateVideoResponse.generatedSamples[0].video.uri and is
+#   downloaded with the same API-key header (files are kept ~2 days).
+# - Veo 3.1 accepts durationSeconds of 4, 6 or 8 only, and aspect ratios
+#   16:9 / 9:16 — requests are snapped to what the model supports.
+# ---------------------------------------------------------------------------
+VEO_DURATIONS = (4, 6, 8)
+
+
+def veo_duration(seconds: int) -> int:
+    """Snap a requested clip length to a Veo-supported duration (4/6/8)."""
+    return min(VEO_DURATIONS, key=lambda d: (abs(d - seconds), -d))
+
+
+def veo_aspect_ratio(aspect_ratio: str | None) -> str:
+    """Veo supports 16:9 and 9:16; everything else maps to 16:9."""
+    return "9:16" if aspect_ratio == "9:16" else "16:9"
+
+
+def _video_url() -> str:
+    return (
+        f"{config.GEMINI_API_BASE_URL}/models/"
+        f"{config.GEMINI_VIDEO_MODEL}:predictLongRunning"
+    )
+
+
+def _api_headers() -> dict:
+    return {
+        "x-goog-api-key": config.GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
+
+
+def _provider_error(resp: httpx.Response, action: str) -> GeminiError:
+    detail = ""
+    try:
+        detail = (resp.json().get("error") or {}).get("message", "")
+    except ValueError:
+        detail = ""
+    return GeminiError(
+        f"Gemini {action} failed (HTTP {resp.status_code})"
+        f"{': ' + detail if detail else ''}."
+    )
+
+
+def build_video_payload(
+    prompt: str,
+    seconds: int,
+    aspect_ratio: str | None,
+    image_bytes: bytes | None = None,
+    image_mime: str | None = None,
+) -> dict:
+    """The exact predictLongRunning request body for a Veo generation."""
+    instance: dict = {"prompt": prompt}
+    if image_bytes is not None:
+        instance["image"] = {
+            "bytesBase64Encoded": base64.b64encode(image_bytes).decode("ascii"),
+            "mimeType": image_mime or "image/jpeg",
+        }
+    return {
+        "instances": [instance],
+        "parameters": {
+            "aspectRatio": veo_aspect_ratio(aspect_ratio),
+            "durationSeconds": veo_duration(seconds),
+        },
+    }
+
+
+def create_video_operation(
+    prompt: str,
+    seconds: int,
+    aspect_ratio: str | None,
+    image_bytes: bytes | None = None,
+    image_mime: str | None = None,
+    client: httpx.Client | None = None,
+) -> str:
+    """Start a Veo generation; returns the long-running operation name."""
+    if not config.GEMINI_API_KEY:
+        raise GeminiNotConfigured(
+            "Gemini video is not configured on this engine: GEMINI_API_KEY is not set."
+        )
+    http = _client(client)
+    try:
+        resp = http.post(
+            _video_url(),
+            json=build_video_payload(prompt, seconds, aspect_ratio, image_bytes, image_mime),
+            headers=_api_headers(),
+        )
+    except httpx.HTTPError as exc:
+        raise GeminiError(f"Could not reach the Gemini API: {exc}") from exc
+    if resp.status_code != 200:
+        raise _provider_error(resp, "video creation")
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise GeminiError("Gemini API returned an unreadable response.") from exc
+    name = body.get("name")
+    if not name:
+        raise GeminiError("Gemini API returned no operation name for the video job.")
+    return str(name)
+
+
+def poll_video_operation(
+    operation_name: str,
+    client: httpx.Client | None = None,
+) -> dict:
+    """One poll of a Veo operation.
+
+    Returns {"status": "processing" | "completed" | "failed",
+    "url": <download URI when completed>, "error": <text when failed>} —
+    the same shape as the Agnes poller so the job runner can treat both
+    providers alike.
+    """
+    if not config.GEMINI_API_KEY:
+        raise GeminiNotConfigured(
+            "Gemini video is not configured on this engine: GEMINI_API_KEY is not set."
+        )
+    http = _client(client)
+    try:
+        resp = http.get(
+            f"{config.GEMINI_API_BASE_URL}/{operation_name}",
+            headers=_api_headers(),
+        )
+    except httpx.HTTPError as exc:
+        raise GeminiError(f"Could not reach the Gemini API: {exc}") from exc
+    if resp.status_code != 200:
+        raise _provider_error(resp, "video status check")
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise GeminiError("Gemini API returned an unreadable status.") from exc
+    if not body.get("done"):
+        return {"status": "processing", "url": None, "error": None}
+    error = body.get("error")
+    if isinstance(error, dict) and error.get("message"):
+        return {"status": "failed", "url": None, "error": str(error["message"])}
+    samples = (
+        (body.get("response") or {}).get("generateVideoResponse") or {}
+    ).get("generatedSamples") or []
+    uri = None
+    if samples and isinstance(samples[0], dict):
+        uri = (samples[0].get("video") or {}).get("uri")
+    if not uri:
+        return {
+            "status": "failed",
+            "url": None,
+            "error": "Gemini finished the video job without a video URI.",
+        }
+    return {"status": "completed", "url": uri, "error": None}
+
+
+def fetch_video_bytes(uri: str, client: httpx.Client | None = None) -> bytes:
+    """Download a finished Veo video (the URI needs the API-key header)."""
+    if not config.GEMINI_API_KEY:
+        raise GeminiNotConfigured(
+            "Gemini video is not configured on this engine: GEMINI_API_KEY is not set."
+        )
+    http = _client(client)
+    try:
+        resp = http.get(
+            uri,
+            headers={"x-goog-api-key": config.GEMINI_API_KEY},
+            follow_redirects=True,
+        )
+    except httpx.HTTPError as exc:
+        raise GeminiError(f"Could not download the Gemini video: {exc}") from exc
+    if resp.status_code != 200:
+        raise _provider_error(resp, "video download")
+    if not resp.content:
+        raise GeminiError("Gemini returned an empty video file.")
+    return resp.content
