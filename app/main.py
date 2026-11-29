@@ -11,6 +11,10 @@ AI-ENGINE-SPEC.md §6.1):
                            (Google Gemini; 503 when GEMINI_API_KEY unset)
   POST /ai-plan            JSON {prompt, project} -> validated edit plan
                            (Google Gemini text; 503 when key unset)
+  GET  /tts/voices         curated Edge TTS voice list (Hindi first)
+  POST /tts                JSON {text, voice?, rate?} -> one MP3
+                           (open-source edge-tts; long texts are chunked
+                           server-side and joined with ffmpeg)
   GET  /status/{job_id}    job state; result_url when done
   GET  /files/{name}       temporarily hosted upload / result (no auth —
                            Agnes must fetch uploads; names are unguessable
@@ -32,7 +36,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from . import config, jobs, planning, storage
-from .providers import agnes, gemini, pollinations
+from .providers import agnes, gemini, pollinations, tts
 from .security import rate_limit, require_api_key
 
 app = FastAPI(title="OpenCut Studio AI Engine", version="1.0.0")
@@ -105,6 +109,12 @@ class TextToVideoIn(BaseModel):
 class AiPlanIn(BaseModel):
     prompt: str
     project: dict | None = None
+
+
+class TtsIn(BaseModel):
+    text: str
+    voice: str | None = None
+    rate: str | None = None
 
 
 ALLOWED_ASPECT_RATIOS = set(agnes.SUPPORTED_RATIOS) | {"21:9"}
@@ -428,6 +438,58 @@ def ai_plan(body: AiPlanIn):
     }
 
 
+@app.get("/tts/voices", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def tts_voices():
+    """The curated Edge TTS voice list (ids verified against Microsoft's
+    live voice catalogue). Hindi voices come first — the editor's
+    audience is Indian — then Indian/US/British English."""
+    return {"success": True, "voices": tts.VOICES, "provider": "edge-tts"}
+
+
+@app.post("/tts", dependencies=[Depends(require_api_key), Depends(rate_limit)])
+def text_to_speech(body: TtsIn, request: Request):
+    """Synthesise speech with Edge TTS (open-source, no provider key).
+
+    Synchronous: returns one MP3 on the engine's /files/ hosting. Long
+    texts (the editor allows up to ~5000 words) are chunked server-side
+    and joined into a single file by the provider module.
+    """
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Text is required.")
+    if len(text) > config.TTS_MAX_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Text is too long (max {config.TTS_MAX_CHARS} characters).",
+        )
+    voice = body.voice or tts.DEFAULT_VOICE
+    if not tts.is_valid_voice(voice):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown voice '{voice}'. Use one of the /tts/voices ids.",
+        )
+    try:
+        rate = tts.normalize_rate(body.rate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    name = storage.new_name(".mp3")
+    dest = storage.file_path(name)
+    try:
+        chunks = tts.synthesize_to_file(text, voice, rate, dest)
+    except tts.TtsError as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=502, detail=str(exc))
+    return {
+        "success": True,
+        "result_url": storage.public_url(name, _request_base(request)),
+        "provider": "edge-tts",
+        "voice": voice,
+        "characters": len(text),
+        "chunks": chunks,
+    }
+
+
 @app.get("/status/{job_id}", dependencies=[Depends(require_api_key), Depends(rate_limit)])
 def status(job_id: str, request: Request):
     job = jobs.get_job(job_id)
@@ -441,6 +503,7 @@ def status(job_id: str, request: Request):
             "url": None,
             "error": "job expired — please generate again",
             "message": None,
+            "provider": None,
         }
     result_url = job.get("result_url")
     if job["status"] == "done" and job.get("result_name"):
@@ -455,6 +518,9 @@ def status(job_id: str, request: Request):
         # Waiting-state detail (e.g. 'queued' while the Agnes free
         # queue is full) so clients can show an honest waiting message.
         "message": job.get("message"),
+        # Which provider in the fallback chain is working on / produced
+        # this video: "agnes" | "gemini-veo" | "pollinations".
+        "provider": job.get("provider"),
     }
 
 

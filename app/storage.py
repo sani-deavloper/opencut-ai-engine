@@ -14,7 +14,7 @@ import httpx
 
 from . import config
 
-_NAME_RE = re.compile(r"^[a-f0-9]{32}\.(jpg|jpeg|png|webp|mp4)$")
+_NAME_RE = re.compile(r"^[a-f0-9]{32}\.(jpg|jpeg|png|webp|mp4|mp3|wav)$")
 
 CONTENT_TYPES = {
     ".jpg": "image/jpeg",
@@ -22,6 +22,8 @@ CONTENT_TYPES = {
     ".png": "image/png",
     ".webp": "image/webp",
     ".mp4": "video/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
 }
 
 

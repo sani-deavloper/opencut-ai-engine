@@ -108,6 +108,15 @@ GEMINI_VIDEO_MODEL = os.environ.get("GEMINI_VIDEO_MODEL", "veo-3.1-fast-generate
 GEMINI_API_BASE_URL = os.environ.get(
     "GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"
 ).rstrip("/")
+# --- Text to speech (Edge TTS, open-source edge-tts package, no key) --------
+# One /tts request may carry a whole script (the editor allows up to
+# 5000 words ≈ 30k characters); the provider chunks it server-side.
+TTS_MAX_CHARS = _int("AI_TTS_MAX_CHARS", 30000)
+TTS_CHUNK_CHARS = _int("AI_TTS_CHUNK_CHARS", 1800)
+# Optional outbound proxy for the Edge TTS websocket (unset on Render;
+# only needed behind restrictive egress).
+TTS_PROXY = os.environ.get("EDGE_TTS_PROXY", "")
+
 # Pollinations video (fallback provider #2): model on gen.pollinations.ai
 # and a generous timeout — the GET itself generates the video.
 POLLINATIONS_VIDEO_MODEL = os.environ.get("POLLINATIONS_VIDEO_MODEL", "veo")
